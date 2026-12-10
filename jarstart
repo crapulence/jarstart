@@ -1,0 +1,221 @@
+#!/usr/bin/env zsh
+set -e
+
+if [[ ${1:-} == --help ]]; then
+    print 'Usage: jarstart [--select | <JAR path>] [Maven options ...] [-- application args ...]'
+    exit
+fi
+
+manual_select=0
+if [[ ${1:-} == --select ]]; then
+    manual_select=1
+    shift
+fi
+
+automatic=0
+maven_args=()
+if (( manual_select || $# == 0 )); then
+    if [[ ! -f pom.xml ]]; then
+        print -u2 'Run jarstart from a Maven project root containing pom.xml.'
+        exit 1
+    fi
+    automatic=1
+    maven_args=(-DskipTests)
+else
+    jar=${1:a}
+    shift
+fi
+while (( $# )) && [[ $1 != -- ]]; do
+    maven_args+=("$1")
+    shift
+done
+if (( $# )); then shift; fi
+
+umask 077
+zmodload zsh/system
+
+for dependency in mvn java unzip shasum uuidgen; do
+    if ! command -v "$dependency" >/dev/null; then
+        print -u2 -- "Required command not found: $dependency"
+        exit 1
+    fi
+done
+
+lock_fds=()
+lock() {
+    local lock_path=$1 lock_fd
+    mkdir -p -- "${lock_path:h}"
+    touch -- "$lock_path"
+    if ! zsystem flock -t 0 -f lock_fd "$lock_path"; then
+        print -u2 'A build or restart is already in progress. Try again shortly.'
+        exit 1
+    fi
+    lock_fds+=("$lock_fd")
+}
+
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/jar-restart
+project_key=$(print -rn -- "${PWD:A}" | shasum -a 256)
+lock "$cache/projects/${project_key%% *}/lock"
+
+mvn package "${maven_args[@]}"
+
+if (( automatic )); then
+    candidates=()
+    for candidate in **/target/*.jar(N.); do
+        [[ -f ${candidate:h:h}/pom.xml && ${candidate:t} != original-* ]] || continue
+        if unzip -p "$candidate" META-INF/MANIFEST.MF 2>/dev/null |
+            awk '/^\r?$/ { exit } /^Main-Class: [^[:space:]]/ { found=1 } END { exit !found }'; then
+            candidates+=("$candidate")
+        fi
+    done
+
+    if (( ! manual_select && ${#candidates} > 1 )); then
+        admin_candidates=()
+        for candidate in "${candidates[@]}"; do
+            module=${candidate:h:h}
+            [[ $module != */* && $module == *-admin ]] || continue
+            if [[ ${candidate:t} == "$module.jar" || ${candidate:t} == "$module"-[0-9]*.jar ]]; then
+                admin_candidates+=("$candidate")
+            fi
+        done
+        if (( ${#admin_candidates} == 1 )); then
+            candidates=("${admin_candidates[1]}")
+        fi
+    fi
+
+    if (( ${#candidates} == 0 )); then
+        print -u2 'Build succeeded, but no executable JAR was found in a Maven target directory.'
+        exit 1
+    fi
+
+    selected=1
+    if (( manual_select || ${#candidates} > 1 )); then
+        if [[ ! -t 0 || ! -t 2 || ${TERM:-dumb} == dumb ]]; then
+            print -u2 'Interactive selection requires a terminal. Specify a JAR path:'
+            printf '  %s\n' "${candidates[@]}" >&2
+            exit 1
+        fi
+
+        print -u2 'Choose a JAR (↑/↓ to move, Enter to launch, Ctrl+C to cancel)'
+        while true; do
+            for (( index=1; index<=${#candidates}; index++ )); do
+                label=${(V)candidates[index]}
+                width=$(( COLUMNS > 8 ? COLUMNS - 5 : 1 ))
+                if (( ${#label} > width )); then
+                    label="…${label[-$width,-1]}"
+                fi
+                if (( index == selected )); then
+                    printf '\033[2K> %s\n' "$label" >&2
+                else
+                    printf '\033[2K  %s\n' "$label" >&2
+                fi
+            done
+
+            while read -rsk 1 keypress; do
+                case $keypress in
+                    $'\n'|$'\r') break 2 ;;
+                    $'\e')
+                        if read -rsk 2 -t 0.2 arrow; then
+                            case $arrow in
+                                '[A'|'OA') selected=$(( selected > 1 ? selected - 1 : ${#candidates} )) ;;
+                                '[B'|'OB') selected=$(( selected < ${#candidates} ? selected + 1 : 1 )) ;;
+                                *) continue ;;
+                            esac
+                            printf '\033[%dA' "${#candidates}" >&2
+                            continue 2
+                        fi
+                        ;;
+                esac
+            done
+            exit 1
+        done
+    fi
+
+    jar=${candidates[selected]:a}
+    print -r -- "Selected JAR: ${candidates[selected]}"
+fi
+
+key=$(print -rn -- "$jar" | shasum -a 256)
+state=$cache/${key%% *}
+lock "$state/lock"
+
+if [[ ! -f $jar ]]; then
+    print -u2 -- "Build succeeded, but JAR was not found: $jar"
+    exit 1
+fi
+
+is_previous_java() {
+    [[ $previous_pid == <1-> && -n $token ]] &&
+        [[ $(ps -ww -p "$previous_pid" -o command=) == *" -Djar.restart.token=$token "* ]]
+}
+
+if [[ -s $state/process ]]; then
+    read -r previous_pid token < "$state/process"
+    if is_previous_java; then
+        kill -TERM "$previous_pid" 2>/dev/null || ! is_previous_java
+        deadline=$(( SECONDS + 10 ))
+        while is_previous_java; do
+            if (( SECONDS >= deadline )); then
+                print -u2 -- "Process $previous_pid is still shutting down. Log: $state/java.log"
+                exit 1
+            fi
+            sleep 0.2
+        done
+    fi
+fi
+
+log_file=$state/java.log
+touch -- "$log_file"
+log_start=$(( $(wc -c < "$log_file") + 1 ))
+print -r -- "Build succeeded. Launching ${jar:t}."
+
+token=$(uuidgen)
+nohup java "-Djar.restart.token=$token" -jar "$jar" "$@" >> "$log_file" 2>&1 </dev/null &
+new_pid=$!
+stop_requested=0
+forced_stop=0
+trap '
+    if (( ! stop_requested )); then
+        stop_requested=1
+        if kill -TERM "$new_pid" 2>/dev/null; then
+            print -r -- "Stopping ${jar:t} (PID $new_pid). Press Ctrl+C again to force it."
+        fi
+    elif (( ! forced_stop )) && kill -KILL "$new_pid" 2>/dev/null; then
+        forced_stop=1
+        print -r -- "Sent SIGKILL to ${jar:t} (PID $new_pid)."
+    fi
+' INT
+print -r -- "$new_pid $token" > "$state/process"
+for lock_fd in "${lock_fds[@]}"; do
+    zsystem flock -u "$lock_fd"
+done
+
+print -r -- "Java PID $new_pid. Press Ctrl+C to stop."
+(trap "" INT; exec tail -f -c "+$log_start" "$log_file") &
+log_pid=$!
+trap 'kill "$log_pid" 2>/dev/null || true' EXIT
+
+while kill -0 "$new_pid" 2>/dev/null; do
+    sleep 1 || true
+done
+
+# Give tail time to print the final lines after Java exits.
+sleep 1 || true
+java_status=0
+wait "$new_pid" || java_status=$?
+if (( stop_requested )); then
+    if (( forced_stop )); then
+        print -r -- "${jar:t} was forcibly stopped."
+    else
+        print -r -- "${jar:t} stopped."
+    fi
+    exit 130
+fi
+if (( java_status != 0 )); then
+    print -u2 -- "${jar:t} exited with status $java_status."
+    if tail -c "+$log_start" "$log_file" |
+        grep -qiE 'address already in use|port [0-9]+ (was already|is already) in use'; then
+        print -u2 'Port already in use. To find its owner, run lsof -nP -iTCP:<port> -sTCP:LISTEN.'
+    fi
+fi
+exit "$java_status"
