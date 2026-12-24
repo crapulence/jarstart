@@ -57,9 +57,13 @@ cache=${XDG_CACHE_HOME:-$HOME/.cache}/jar-restart
 project_key=$(print -rn -- "${PWD:A}" | shasum -a 256)
 lock "$cache/projects/${project_key%% *}/lock"
 
-mvn package "${maven_args[@]}"
+timeout=${JARSTART_STOP_TIMEOUT-300}
+if [[ $timeout != <1-86400> ]]; then
+    print -u2 'JARSTART_STOP_TIMEOUT must be an integer between 1 and 86400 seconds.'
+    exit 1
+fi
 
-if (( automatic )); then
+select_jar() {
     candidates=()
     for candidate in **/target/*.jar(N.); do
         [[ -f ${candidate:h:h}/pom.xml && ${candidate:t} != original-* ]] || continue
@@ -84,8 +88,8 @@ if (( automatic )); then
     fi
 
     if (( ${#candidates} == 0 )); then
-        print -u2 'Build succeeded, but no executable JAR was found in a Maven target directory.'
-        exit 1
+        jar=''
+        return 0
     fi
 
     selected=1
@@ -133,35 +137,61 @@ if (( automatic )); then
 
     jar=${candidates[selected]:a}
     print -r -- "Selected JAR: ${candidates[selected]}"
-fi
-
-key=$(print -rn -- "$jar" | shasum -a 256)
-state=$cache/${key%% *}
-lock "$state/lock"
-
-if [[ ! -f $jar ]]; then
-    print -u2 -- "Build succeeded, but JAR was not found: $jar"
-    exit 1
-fi
+}
 
 is_previous_java() {
     [[ $previous_pid == <1-> && -n $token ]] &&
         [[ $(ps -ww -p "$previous_pid" -o command=) == *" -Djar.restart.token=$token "* ]]
 }
 
-if [[ -s $state/process ]]; then
-    read -r previous_pid token < "$state/process"
-    if is_previous_java; then
-        kill -TERM "$previous_pid" 2>/dev/null || ! is_previous_java
-        deadline=$(( SECONDS + 10 ))
-        while is_previous_java; do
-            if (( SECONDS >= deadline )); then
-                print -u2 -- "Process $previous_pid is still shutting down. Log: $state/java.log"
-                exit 1
-            fi
-            sleep 0.2
-        done
+prepare_jar() {
+    key=$(print -rn -- "$jar" | shasum -a 256)
+    state=$cache/${key%% *}
+    lock "$state/lock"
+
+    if [[ -s $state/process ]]; then
+        read -r previous_pid token < "$state/process"
+        if is_previous_java; then
+            print -u2 -- "Waiting up to ${timeout}s for process $previous_pid to exit."
+            kill -TERM "$previous_pid" 2>/dev/null || ! is_previous_java
+            deadline=$(( SECONDS + timeout ))
+            while is_previous_java; do
+                if (( SECONDS >= deadline )); then
+                    print -u2 -- "Process $previous_pid is still shutting down. Build cancelled. Log: $state/java.log"
+                    exit 1
+                fi
+                sleep 0.2
+            done
+        fi
     fi
+}
+
+# Resolve an existing target before Maven can overwrite its classes.
+if (( automatic )); then
+    select_jar
+fi
+prepared_jar=$jar
+if [[ -n $jar ]]; then
+    prepare_jar
+fi
+
+mvn package "${maven_args[@]}"
+
+# First build or a changed artifact name (for example, a new version).
+if (( automatic )) && [[ -z $jar || ! -f $jar ]]; then
+    select_jar
+    if (( ${#candidates} == 0 )); then
+        print -u2 'Build succeeded, but no executable JAR was found in a Maven target directory.'
+        exit 1
+    fi
+fi
+if [[ $jar != "$prepared_jar" ]]; then
+    prepare_jar
+fi
+
+if [[ ! -f $jar ]]; then
+    print -u2 -- "Build succeeded, but JAR was not found: $jar"
+    exit 1
 fi
 
 log_file=$state/java.log
